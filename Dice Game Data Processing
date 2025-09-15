@@ -1,0 +1,110 @@
+"""
+Dice Game Data Processing — solution script
+Reads the provided CSV datasets, produces aggregate metrics, and writes outputs.
+"""
+import argparse
+from pathlib import Path
+import pandas as pd
+
+def load_csv(dirpath, name):
+    p = Path(dirpath) / name
+    if not p.exists():
+        print(f"[WARN] {name} not found in {dirpath}")
+        return None
+    return pd.read_csv(p, low_memory=False)
+
+def to_datetime(df, col):
+    if col in df.columns:
+        return pd.to_datetime(df[col], errors='coerce')
+    return df
+
+def main(data_dir):
+    data_dir = Path(data_dir)
+    outputs = Path("outputs")
+    outputs.mkdir(exist_ok=True)
+    # Load datasets
+    user = load_csv(data_dir, "user.csv")
+    user_registration = load_csv(data_dir, "user_registration.csv")
+    plan = load_csv(data_dir, "plan.csv")
+    user_plan = load_csv(data_dir, "user_plan.csv")
+    user_play_session = load_csv(data_dir, "user_play_session.csv")
+    user_payment_detail = load_csv(data_dir, "user_payment_detail.csv")
+    channel_code = load_csv(data_dir, "channel_code.csv")
+    status_code = load_csv(data_dir, "status_code.csv")
+    plan_payment_frequency = load_csv(data_dir, "plan_payment_frequency.csv")
+
+    # Basic cleaning
+    if user_play_session is not None:
+        user_play_session = to_datetime(user_play_session, "start_datetime")
+        user_play_session = to_datetime(user_play_session, "end_datetime")
+        # Normalize channel and status columns
+        if "channel_code" in user_play_session.columns:
+            user_play_session["channel_code"] = user_play_session["channel_code"].astype(str)
+        if "total_score" in user_play_session.columns:
+            user_play_session["total_score"] = pd.to_numeric(user_play_session["total_score"], errors='coerce').fillna(0).astype(int)
+
+    # 1) Sessions by channel
+    if user_play_session is not None:
+        sessions_by_channel = user_play_session.groupby("channel_code").agg(
+            sessions_count = ("play_session_id","count"),
+            avg_score = ("total_score","mean"),
+            total_score = ("total_score","sum")
+        ).reset_index()
+        sessions_by_channel.to_csv(outputs / "sessions_by_channel.csv", index=False)
+    else:
+        sessions_by_channel = None
+
+    # 2) Registered users by payment frequency (onetime vs subscription)
+    if user_plan is not None and plan is not None:
+        merged = user_plan.merge(plan, on="plan_id", how="left")
+        users_by_freq = merged.groupby("payment_frequency_code").agg(
+            user_count = ("user_registration_id","nunique"),
+            plan_count = ("plan_id","count")
+        ).reset_index()
+        users_by_freq.to_csv(outputs / "users_by_payment_frequency.csv", index=False)
+    else:
+        users_by_freq = None
+
+    # 3) Gross revenue estimate for 2024: sum of plan.cost_amount for user_plan entries that started in 2024
+    revenue = None
+    if user_plan is not None and plan is not None:
+        up = user_plan.copy()
+        up["start_date"] = pd.to_datetime(up["start_date"], errors="coerce")
+        up_2024 = up[up["start_date"].dt.year == 2024]
+        merged2 = up_2024.merge(plan[["plan_id","cost_amount","payment_frequency_code"]], on="plan_id", how="left")
+        # For subscription vs onetime: treat subscription as cost_amount for the first payment
+        merged2["cost_amount"] = pd.to_numeric(merged2["cost_amount"], errors="coerce").fillna(0)
+        gross_revenue = merged2["cost_amount"].sum()
+        revenue = {"gross_revenue_2024": float(gross_revenue)}
+        # Save detail
+        merged2.to_csv(outputs / "user_plan_2024_revenue_detail.csv", index=False)
+    # 4) Top players by total score
+    top_players = None
+    if user_play_session is not None:
+        top_players = user_play_session.groupby("user_id").agg(
+            sessions = ("play_session_id","count"),
+            total_score = ("total_score","sum"),
+            avg_score = ("total_score","mean")
+        ).reset_index().sort_values("total_score", ascending=False)
+        top_players.to_csv(outputs / "top_players_by_score.csv", index=False)
+
+    # Print quick summary
+    print("=== Summary ===")
+    if sessions_by_channel is not None:
+        print("Sessions by channel:")
+        print(sessions_by_channel.to_string(index=False))
+    if users_by_freq is not None:
+        print("\nUsers by payment frequency:")
+        print(users_by_freq.to_string(index=False))
+    if revenue is not None:
+        print(f"\nEstimated gross revenue for 2024: ${revenue['gross_revenue_2024']:.2f}")
+    if top_players is not None:
+        print("\nTop 5 players by total score:")
+        print(top_players.head(5).to_string(index=False))
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--data-dir', required=True, help='Path to the extracted Dice Game Datasets folder')
+    args = parser.parse_args()
+    main(args.data_dir)
